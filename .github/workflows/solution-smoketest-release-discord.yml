@@ -1,0 +1,144 @@
+# LÖSUNG zum Aufgabenblatt "GitHub Actions erweitern – Smoke-Test, Release & Discord"
+#
+# Baut auf azure-webapps-dotnet-core.yml auf und ergänzt:
+#   1. Smoke-Test nach dem Deployment   (jtalk/url-health-check-action)
+#   2. GitHub-Release bei Tag "v*"       (softprops/action-gh-release)
+#   3. Discord-Benachrichtigung          (sarisia/actions-status-discord)
+#
+# Benötigte Secrets:
+#   AZURE_WEBAPP_PUBLISH_PROFILE  (wie bisher)
+#   DISCORD_WEBHOOK               (Webhook-URL aus Discord)
+#
+# ACHTUNG: Dieser Workflow hat dieselben Trigger wie azure-webapps-dotnet-core.yml.
+# Zum Testen den alten Workflow deaktivieren (Actions -> Workflow -> "..." -> Disable workflow),
+# sonst wird bei jedem Push doppelt deployt.
+
+name: Build, deploy, smoke-test, release & notify
+
+env:
+  AZURE_WEBAPP_NAME: WeatherForDIWI    # set this to the name of your Azure Web App
+  AZURE_WEBAPP_PACKAGE_PATH: '.'      # set this to the path to your web app project, defaults to the repository root
+  DOTNET_VERSION: '10'                 # set this to the .NET Core version to use
+
+on:
+  push:
+    branches: [ "main" ]
+    tags: [ "v*" ]                     # NEU: auch bei Versions-Tags (v1.0.0, v1.2.3, ...) starten
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up .NET Core
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Set up dependency caching for faster builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Build with dotnet
+        working-directory: ./WebApi-Weather
+        run: dotnet build --configuration Release
+
+      - name: dotnet publish
+        working-directory: ./WebApi-Weather
+        run: dotnet publish ./WebApi-Weather.csproj -c Release -o ${{env.DOTNET_ROOT}}/myapp
+
+      - name: Upload artifact for deployment job
+        uses: actions/upload-artifact@v4
+        with:
+          name: .net-app
+          path: ${{env.DOTNET_ROOT}}/myapp
+
+  deploy:
+    permissions:
+      contents: none
+    runs-on: ubuntu-latest
+    needs: build
+    environment:
+      name: 'Azure'
+      url: ${{ steps.deploy-to-webapp.outputs.webapp-url }}
+
+    steps:
+      - name: Check secret exists
+        run: |
+          if [ -z "${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}" ]; then
+            echo "Secret missing!"
+            exit 1
+          else
+            echo "Secret found"
+          fi
+
+      - name: Download artifact from build job
+        uses: actions/download-artifact@v4
+        with:
+          name: .net-app
+
+      - name: Deploy to Azure Web App
+        id: deploy-to-webapp
+        uses: azure/webapps-deploy@v2
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: ${{ env.AZURE_WEBAPP_PACKAGE_PATH }}
+
+      # NEU (Aufgabe 1): prüfen, ob die deployte API wirklich antwortet.
+      # Mehrere Versuche, weil die App im Free-Tarif erst "aufwachen" muss (Cold Start).
+      - name: Smoke-Test der API
+        uses: jtalk/url-health-check-action@v4
+        with:
+          url: ${{ steps.deploy-to-webapp.outputs.webapp-url }}/WeatherForecast
+          max-attempts: 5
+          retry-delay: 20s
+
+  # NEU (Aufgabe 2): Release nur bei Tags, und erst nach erfolgreichem Deployment + Smoke-Test.
+  release:
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write                  # nötig, um eine Release anzulegen
+
+    steps:
+      - name: Artefakt herunterladen
+        uses: actions/download-artifact@v4
+        with:
+          name: .net-app
+          path: app
+
+      - name: ZIP-Datei erstellen
+        run: cd app && zip -r ../weather-api-${{ github.ref_name }}.zip .
+
+      - name: Release erstellen
+        uses: softprops/action-gh-release@v2
+        with:
+          files: weather-api-${{ github.ref_name }}.zip
+          generate_release_notes: true
+
+  # NEU (Aufgabe 3): immer benachrichtigen, auch wenn vorher etwas fehlgeschlagen ist.
+  notify:
+    runs-on: ubuntu-latest
+    needs: [ build, deploy, release ]
+    if: always()
+
+    steps:
+      - name: Discord-Nachricht senden
+        uses: sarisia/actions-status-discord@v1
+        with:
+          webhook: ${{ secrets.DISCORD_WEBHOOK }}
+          status: ${{ contains(needs.*.result, 'failure') && 'failure' || 'success' }}
+          title: "Weather-API: ${{ github.ref_name }}"
+          description: "Ausgelöst von ${{ github.actor }}"
